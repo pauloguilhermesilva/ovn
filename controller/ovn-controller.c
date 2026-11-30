@@ -3983,13 +3983,6 @@ en_non_vif_data_run(const struct engine_context *eng_ctx OVS_UNUSED,
                     struct engine_node *node, void *data)
 {
     struct ed_type_non_vif_data *ed_non_vif_data = data;
-    simap_destroy(&ed_non_vif_data->patch_ofports);
-    chassis_tunnels_destroy(&ed_non_vif_data->chassis_tunnels);
-    flow_based_tunnels_destroy(ed_non_vif_data->flow_tunnels);
-
-    simap_init(&ed_non_vif_data->patch_ofports);
-    hmap_init(&ed_non_vif_data->chassis_tunnels);
-    flow_based_tunnels_init(ed_non_vif_data->flow_tunnels);
 
     const struct ovsrec_open_vswitch_table *ovs_table =
         EN_OVSDB_GET(engine_get_input("OVS_open_vswitch", node));
@@ -4009,15 +4002,43 @@ en_non_vif_data_run(const struct engine_context *eng_ctx OVS_UNUSED,
         = chassis_lookup_by_name(sbrec_chassis_by_name, chassis_id);
     ovs_assert(chassis);
 
-    ed_non_vif_data->use_flow_based_tunnels =
+    bool use_flow_based_tunnels =
         is_flow_based_tunnels_enabled(ovs_table, chassis);
 
-    local_nonvif_data_run(br_int, chassis, sbrec_chassis_by_name,
-                          &ed_non_vif_data->patch_ofports,
-                          &ed_non_vif_data->chassis_tunnels,
-                          ed_non_vif_data->flow_tunnels);
+    struct simap patch_ofports = SIMAP_INITIALIZER(&patch_ofports);
+    struct hmap chassis_tunnels = HMAP_INITIALIZER(&chassis_tunnels);
+    struct flow_based_tunnel flow_tunnels[TUNNEL_TYPE_MAX];
 
-    return EN_UPDATED;
+    flow_based_tunnels_init(flow_tunnels);
+    local_nonvif_data_run(br_int, chassis, sbrec_chassis_by_name,
+                          &patch_ofports, &chassis_tunnels, flow_tunnels);
+
+    enum engine_node_state state = EN_UNCHANGED;
+    if (use_flow_based_tunnels != ed_non_vif_data->use_flow_based_tunnels
+        || !simap_equal(&patch_ofports, &ed_non_vif_data->patch_ofports)
+        || !chassis_tunnels_equal(&chassis_tunnels,
+                                  &ed_non_vif_data->chassis_tunnels)
+        || !flow_based_tunnels_equal(flow_tunnels,
+                                     ed_non_vif_data->flow_tunnels)) {
+        ed_non_vif_data->use_flow_based_tunnels = use_flow_based_tunnels;
+        simap_swap(&ed_non_vif_data->patch_ofports, &patch_ofports);
+        hmap_swap(&ed_non_vif_data->chassis_tunnels, &chassis_tunnels);
+        for (size_t i = 0; i < TUNNEL_TYPE_MAX; i++) {
+            struct flow_based_tunnel tmp = ed_non_vif_data->flow_tunnels[i];
+            ed_non_vif_data->flow_tunnels[i] = flow_tunnels[i];
+            flow_tunnels[i] = tmp;
+        }
+        state = EN_UPDATED;
+    }
+    /* Otherwise, nothing that the dependent nodes consume changed, e.g., a
+     * new patch or tunnel interface that has no ofport yet.  Keep the current
+     * data. */
+
+    simap_destroy(&patch_ofports);
+    chassis_tunnels_destroy(&chassis_tunnels);
+    flow_based_tunnels_destroy(flow_tunnels);
+
+    return state;
 }
 
 static enum engine_input_handler_result
