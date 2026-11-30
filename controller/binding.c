@@ -2794,6 +2794,49 @@ ovs_interface_change_need_handle(const struct ovsrec_interface *iface_rec,
     return false;
 }
 
+/* There may be new local datapaths added by the incremental handling, so go
+ * through each port_binding of newly added local datapaths to update related
+ * local_datapaths if needed. */
+static void
+handle_new_local_datapaths(struct binding_ctx_in *b_ctx_in,
+                           struct binding_ctx_out *b_ctx_out)
+{
+    struct shash bridge_mappings = SHASH_INITIALIZER(&bridge_mappings);
+    add_ovs_bridge_mappings(b_ctx_in->ovs_table, b_ctx_in->bridge_table,
+                            &bridge_mappings);
+
+    struct tracked_datapath *t_dp;
+    HMAP_FOR_EACH (t_dp, node, b_ctx_out->tracked_dp_bindings) {
+        if (t_dp->tracked_type != TRACKED_RESOURCE_NEW) {
+            continue;
+        }
+        struct sbrec_port_binding *target =
+            sbrec_port_binding_index_init_row(
+                b_ctx_in->sbrec_port_binding_by_datapath);
+        sbrec_port_binding_index_set_datapath(target, t_dp->dp);
+
+        const struct sbrec_port_binding *pb;
+        SBREC_PORT_BINDING_FOR_EACH_EQUAL (pb, target,
+            b_ctx_in->sbrec_port_binding_by_datapath) {
+            enum en_lport_type lport_type = get_lport_type(pb);
+            if (lport_type == LP_LOCALNET) {
+                consider_localnet_lport(pb, b_ctx_out);
+                update_ld_localnet_port(pb, &bridge_mappings,
+                                        b_ctx_out->local_datapaths);
+            } else if (lport_type == LP_EXTERNAL) {
+                update_ld_external_ports(pb, b_ctx_out->local_datapaths);
+            } else if (lport_type == LP_VTEP) {
+                update_ld_vtep_port(pb, b_ctx_out->local_datapaths);
+            } else if (pb->n_additional_chassis) {
+                update_ld_multichassis_ports(pb, b_ctx_out->local_datapaths);
+            }
+        }
+        sbrec_port_binding_index_destroy_row(target);
+    }
+
+    shash_destroy(&bridge_mappings);
+}
+
 /* Returns true if the ovs interface changes were handled successfully,
  * false otherwise.
  */
@@ -2916,6 +2959,10 @@ binding_handle_ovs_interface_changes(struct binding_ctx_in *b_ctx_in,
                 break;
             }
         }
+    }
+
+    if (handled) {
+        handle_new_local_datapaths(b_ctx_in, b_ctx_out);
     }
 
     return handled;
@@ -3487,46 +3534,8 @@ delete_done:
         return false;
     }
 
-    /* There may be new local datapaths added by the above handling, so go
-     * through each port_binding of newly added local datapaths to update
-     * related local_datapaths if needed. */
-    struct shash bridge_mappings =
-        SHASH_INITIALIZER(&bridge_mappings);
-    add_ovs_bridge_mappings(b_ctx_in->ovs_table,
-                            b_ctx_in->bridge_table,
-                            &bridge_mappings);
-    struct tracked_datapath *t_dp;
-    HMAP_FOR_EACH (t_dp, node, b_ctx_out->tracked_dp_bindings) {
-        if (t_dp->tracked_type != TRACKED_RESOURCE_NEW) {
-            continue;
-        }
-        struct sbrec_port_binding *target =
-            sbrec_port_binding_index_init_row(
-                b_ctx_in->sbrec_port_binding_by_datapath);
-        sbrec_port_binding_index_set_datapath(target, t_dp->dp);
-
-        SBREC_PORT_BINDING_FOR_EACH_EQUAL (pb, target,
-            b_ctx_in->sbrec_port_binding_by_datapath) {
-            enum en_lport_type lport_type = get_lport_type(pb);
-            if (lport_type == LP_LOCALNET) {
-                consider_localnet_lport(pb, b_ctx_out);
-                update_ld_localnet_port(pb, &bridge_mappings,
-                                        b_ctx_out->local_datapaths);
-            } else if (lport_type == LP_EXTERNAL) {
-                update_ld_external_ports(pb, b_ctx_out->local_datapaths);
-            } else if (lport_type == LP_VTEP) {
-                update_ld_vtep_port(pb, b_ctx_out->local_datapaths);
-            } else if (pb->n_additional_chassis) {
-                update_ld_multichassis_ports(pb,
-                                             b_ctx_out->local_datapaths);
-            }
-        }
-        sbrec_port_binding_index_destroy_row(target);
-    }
-
-    shash_destroy(&bridge_mappings);
-
-    return handled;
+    handle_new_local_datapaths(b_ctx_in, b_ctx_out);
+    return true;
 }
 
 /* Static functions for local_lbindind and binding_lport. */
