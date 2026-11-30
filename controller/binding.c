@@ -2880,6 +2880,13 @@ binding_handle_ovs_interface_changes(struct binding_ctx_in *b_ctx_in,
             b_ctx_out->tunnel_ifaces_changed = true;
             continue;
         }
+        if (!iface_id && !old_iface_id && !strcmp(iface_rec->type, "patch")) {
+            /* Patch interfaces without iface-id (e.g., the ones created by
+             * ovn-controller for localnet and l2gateway ports) don't affect
+             * the runtime data.  Their ofports are tracked by the
+             * non_vif_data node. */
+            continue;
+        }
         if (!iface_id && !old_iface_id && !is_iface_vif(iface_rec)) {
             /* Right now we are not handling ovs_interface changes if the
              * interface doesn't have iface-id or didn't have it

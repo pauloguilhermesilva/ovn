@@ -4668,7 +4668,8 @@ AT_CHECK([as hv1 ovn-appctl -t ovn-controller ct-zone-list | grep -c ln1], [1], 
 ])
 
 # Binding lp1 through the OVS interface makes ls1 local.  Its localnet port
-# must be handled as well.
+# must be handled as well, without a runtime_data recompute.
+check as hv1 ovn-appctl -t ovn-controller vlog/set inc_proc_eng:file:dbg
 check as hv1 ovs-vsctl -- add-port br-int hv1-vif1 -- \
     set interface hv1-vif1 external-ids:iface-id=lp1 ofport-request=1
 wait_for_ports_up lp1
@@ -4676,6 +4677,9 @@ OVS_WAIT_UNTIL([test $(as hv1 ovs-vsctl get Interface \
                 patch-br-int-to-ln1 ofport) -gt 0])
 check ovn-nbctl --wait=hv sync
 
+AT_CHECK([grep 'runtime_data, recompute' hv1/ovn-controller.log \
+          | grep -vc 'recompute .forced'], [1], [0
+])
 OVS_WAIT_UNTIL([as hv1 ovn-appctl -t ovn-controller ct-zone-list | grep -q ln1])
 CHECK_FLOWS_AFTER_RECOMPUTE([hv1], [hv1])
 
