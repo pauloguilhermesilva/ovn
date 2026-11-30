@@ -12945,10 +12945,14 @@ wait_column "$chassis" Port_Binding chassis logical_port=cr-r0-ext2
 check ovn-nbctl --wait=hv sync
 check_bfd_packets no
 
+# Both LRPs share the connected subnet, so their connected route flows have
+# the same match and only one of them is installed.  Which one depends on the
+# order in which the flows were computed, so it may change after a recompute.
+routing=$(ovn-debug lflow-stage-to-oftable lr_in_ip_routing)
 OVN_CLEANUP([gw1
-ignored_tables=OFTABLE_PHY_TO_LOG
+ignored_tables=OFTABLE_PHY_TO_LOG,$routing
 ], [gw2
-ignored_tables=OFTABLE_PHY_TO_LOG
+ignored_tables=OFTABLE_PHY_TO_LOG,$routing
 ])
 AT_CLEANUP
 ])

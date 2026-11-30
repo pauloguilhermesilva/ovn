@@ -363,7 +363,7 @@ digraph "Incremental-Processing-Engine" {
 	port_groups -> lflow_output [[label="lflow_output_port_groups_handler"]];
 	template_vars -> lflow_output [[label="lflow_output_template_vars_handler"]];
 	runtime_data -> lflow_output [[label="lflow_output_runtime_data_handler"]];
-	non_vif_data -> lflow_output [[label=""]];
+	non_vif_data -> lflow_output [[label="lflow_output_non_vif_data_handler"]];
 	SB_multicast_group -> lflow_output [[label="lflow_output_sb_multicast_group_handler"]];
 	SB_chassis -> lflow_output [[label="pflow_lflow_output_sb_chassis_handler"]];
 	SB_port_binding -> lflow_output [[label="lflow_output_sb_port_binding_handler"]];

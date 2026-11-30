@@ -3955,6 +3955,8 @@ struct ed_type_non_vif_data {
                                  /* Array of flow-based tunnels indexed by
                                   * tunnel type. */
     bool use_flow_based_tunnels; /* Enable flow-based tunnels. */
+    bool tunnels_changed; /* True if the last run that marked the node
+                           * updated changed 'chassis_tunnels'. */
 };
 
 static void *
@@ -4013,13 +4015,17 @@ en_non_vif_data_run(const struct engine_context *eng_ctx OVS_UNUSED,
     local_nonvif_data_run(br_int, chassis, sbrec_chassis_by_name,
                           &patch_ofports, &chassis_tunnels, flow_tunnels);
 
+    bool tunnels_changed =
+        !chassis_tunnels_equal(&chassis_tunnels,
+                               &ed_non_vif_data->chassis_tunnels);
+
     enum engine_node_state state = EN_UNCHANGED;
-    if (use_flow_based_tunnels != ed_non_vif_data->use_flow_based_tunnels
+    if (tunnels_changed
+        || use_flow_based_tunnels != ed_non_vif_data->use_flow_based_tunnels
         || !simap_equal(&patch_ofports, &ed_non_vif_data->patch_ofports)
-        || !chassis_tunnels_equal(&chassis_tunnels,
-                                  &ed_non_vif_data->chassis_tunnels)
         || !flow_based_tunnels_equal(flow_tunnels,
                                      ed_non_vif_data->flow_tunnels)) {
+        ed_non_vif_data->tunnels_changed = tunnels_changed;
         ed_non_vif_data->use_flow_based_tunnels = use_flow_based_tunnels;
         simap_swap(&ed_non_vif_data->patch_ofports, &patch_ofports);
         hmap_swap(&ed_non_vif_data->chassis_tunnels, &chassis_tunnels);
@@ -4872,6 +4878,21 @@ lflow_output_template_vars_handler(
     }
 
     return result;
+}
+
+/* lflow_output only consumes 'chassis_tunnels' from non_vif_data (tunnel
+ * ofports used by the fwd_group liveness check).  Changes to patch ofports or
+ * flow-based tunnels alone don't affect logical flows. */
+static enum engine_input_handler_result
+lflow_output_non_vif_data_handler(
+    const struct engine_context *eng_ctx OVS_UNUSED,
+    struct engine_node *node, void *data OVS_UNUSED)
+{
+    struct ed_type_non_vif_data *non_vif_data =
+        engine_get_input_data("non_vif_data", node);
+
+    return non_vif_data->tunnels_changed ? EN_UNHANDLED
+                                         : EN_HANDLED_UNCHANGED;
 }
 
 static enum engine_input_handler_result
@@ -8155,7 +8176,7 @@ inc_proc_ovn_controller_init(
     engine_add_input(&en_lflow_output, &en_runtime_data,
                      lflow_output_runtime_data_handler);
     engine_add_input(&en_lflow_output, &en_non_vif_data,
-                     NULL);
+                     lflow_output_non_vif_data_handler);
 
     engine_add_input(&en_lflow_output, &en_sb_multicast_group,
                      lflow_output_sb_multicast_group_handler);

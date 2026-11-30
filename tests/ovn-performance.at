@@ -506,10 +506,15 @@ OVN_CONTROLLER_EXPECT_NO_HIT(
     [ovn-nbctl --wait=hv lsp-set-options ln-public network_name=public]
 )
 
-OVN_CONTROLLER_EXPECT_HIT_COND(
-    [hv1 hv2 hv3 hv4 hv5], [lflow_run], [=0 =0 >0 =0 =0],
+# The new localnet patch port in hv3 doesn't recompute logical flows, the new
+# local datapaths are handled incrementally.  hv3 is not checked, as claiming
+# the chassis-redirect port may still cancel an engine run (while the SB
+# transaction is in progress) and force a recompute in the next one.
+OVN_CONTROLLER_EXPECT_NO_HIT(
+    [hv1 hv2 hv4 hv5], [lflow_run],
     [ovn-nbctl --wait=hv lrp-set-gateway-chassis lr1-public hv3 30 && ovn-nbctl --wait=hv sync]
 )
+CHECK_FLOWS_AFTER_RECOMPUTE([hv3], [hv3])
 
 # Test physical_run for logical router and other datapath binding changes.
 OVN_CONTROLLER_EXPECT_HIT_COND(
