@@ -7543,3 +7543,222 @@ OVN_CLEANUP_IC([az1], [az2])
 
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-ic -- DGPs of the same transit switch on different IC gateways])
+AT_KEYWORDS([ovn-ic centralize_routing])
+CHECK_SCAPY
+ovn_init_ic_db
+ovn_start az1
+ovn_start az2
+
+OVS_WAIT_FOR_OUTPUT([ovn-ic-sbctl show], [0], [dnl
+availability-zone az1
+availability-zone az2
+])
+check ovn-ic-nbctl --wait=sb ts-add ts1
+
+# Each AZ has 3 computes and 4 IC gateways.  The file "ipmap" maps the
+# underlay IP of every chassis (in hex) to its name.
+net_add n1
+: > ipmap
+chassis_list=
+add_chassis() {
+    local az=$1 name=$2 ip=$3
+    sim_add $name
+    as $name
+    check ovs-vsctl add-br br-phys
+    ovn_az_attach $az n1 br-phys $ip 16
+    echo "$name $ip $(printf '%02x' $(echo $ip | tr . ' '))" >> ipmap
+    chassis_list="$chassis_list $name"
+}
+for a in 1 2; do
+    for i in 1 2 3; do
+        add_chassis az$a az$a-comp$i 172.24.$a.$i
+    done
+    for i in 1 2 3 4; do
+        add_chassis az$a az$a-icgw$i 172.24.$a.1$i
+        check ovs-vsctl set open . external-ids:ovn-is-interconn=true
+    done
+done
+OVN_POPULATE_ARP
+
+# Tenant router lr<n> with subnet<n> = 192.168.<n>.0/24 (VM vm<n> at .10)
+# and a distributed gateway port on ts1 with address 169.254.100.<n>.
+add_tenant() {
+    local az=$1 n=$2 hv=$3
+    ovn_as $az
+    check ovn-nbctl ls-add subnet$n
+    check ovn-nbctl lsp-add subnet$n vm$n \
+        -- lsp-set-addresses vm$n "00:00:00:0$n:00:10 192.168.$n.10"
+    check ovn-nbctl lr-add lr$n
+    check ovn-nbctl lrp-add lr$n lr$n-subnet 00:00:00:0$n:00:01 192.168.$n.1/24
+    check ovn-nbctl lsp-add-router-port subnet$n subnet$n-lr$n lr$n-subnet
+    check ovn-nbctl lrp-add lr$n lr$n-ts 00:00:00:aa:00:0$n 169.254.100.$n/24
+    check ovn-nbctl lsp-add-router-port ts1 ts1-lr$n lr$n-ts
+    as $hv check ovs-vsctl -- add-port br-int vm$n -- \
+        set interface vm$n external-ids:iface-id=vm$n \
+        options:tx_pcap=$hv/vm$n-tx.pcap options:rxq_pcap=$hv/vm$n-rx.pcap
+}
+add_tenant az1 1 az1-comp1
+add_tenant az1 3 az1-comp2
+add_tenant az2 2 az2-comp1
+
+for n in 1 2 3; do
+    az=az1
+    test $n = 2 && az=az2
+    for m in 1 2 3; do
+        test $n = $m && continue
+        check ovn_as $az ovn-nbctl lr-route-add lr$n 192.168.$m.0/24 \
+            169.254.100.$m
+    done
+done
+
+# Every DGP is HA over the 4 IC gateways of its AZ, with priorities
+# decreasing from 100 in the given order.
+set_gws() {
+    local az=$1 lrp=$2; shift 2
+    local prio=100
+    for gw in "$@"; do
+        check ovn_as $az ovn-nbctl lrp-set-gateway-chassis $lrp $gw $prio
+        prio=$((prio - 1))
+    done
+}
+set_gws az1 lr1-ts az1-icgw1 az1-icgw2 az1-icgw3 az1-icgw4
+set_gws az1 lr3-ts az1-icgw3 az1-icgw4 az1-icgw1 az1-icgw2
+set_gws az2 lr2-ts az2-icgw1 az2-icgw2 az2-icgw3 az2-icgw4
+
+for az in az1 az2; do
+    ovn_as $az
+    wait_for_ports_up
+    check ovn-nbctl --wait=hv sync
+done
+check ovn-ic-nbctl --wait=sb sync
+
+ovn_as az1
+wait_row_count Port_Binding 1 logical_port=cr-lr1-ts \
+    chassis=$(fetch_column Chassis _uuid name=az1-icgw1)
+wait_row_count Port_Binding 1 logical_port=cr-lr3-ts \
+    chassis=$(fetch_column Chassis _uuid name=az1-icgw3)
+
+# Tunnel port names are truncated and the IC gateways' names collide, so
+# look tunnels up by remote IP.
+ip_of() {
+    awk -v n=$1 '$1 == n {print $2}' ipmap
+}
+bfd_up() {
+    as $1 ovs-vsctl --bare --columns=bfd_status find Interface \
+        options:remote_ip=$(ip_of $2) | grep -q state=up
+}
+for comp in az1-comp1 az1-comp2; do
+    for gw in az1-icgw1 az1-icgw3; do
+        OVS_WAIT_UNTIL([bfd_up $comp $gw])
+    done
+done
+OVS_WAIT_UNTIL([bfd_up az2-comp1 az2-icgw1])
+OVS_WAIT_UNTIL([ovn_as az1 ovn-sbctl --bare --columns=type find \
+                Port_Binding logical_port=ts1-lr2 | grep -q remote])
+OVS_WAIT_UNTIL([ovn_as az2 ovn-sbctl --bare --columns=type find \
+                Port_Binding logical_port=ts1-lr1 | grep -q remote])
+for gw in az1-icgw1 az1-icgw3; do
+    OVS_WAIT_UNTIL([test -n "$(as $gw ovs-vsctl --bare --columns=name find \
+                    Interface options:remote_ip=$(ip_of az2-icgw1))"])
+done
+for az in az1 az2; do
+    ovn_as $az check ovn-nbctl --wait=hv sync
+done
+
+# hops <src n> <dst n>
+#
+# Prints, sorted, one "<chassis> -> <chassis>" line for every tunnel hop of
+# the packet from vm<src> to vm<dst>, i.e., every packet sent on the
+# underlay that carries the inner IPv4 header 192.168.<src>.10 ->
+# 192.168.<dst>.10.
+hops() {
+    local inner
+    inner=$(printf '%02x' 192 168 $1 10 192 168 $2 10)
+    for c in $chassis_list; do
+        $PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" $c/br-phys_n1-tx.pcap | \
+            awk -v c=$c -v inner=$inner '
+                BEGIN { while ((getline < "ipmap") > 0) name[[$3]] = $1 }
+                # Outer IPv4 header after a 14 bytes Ethernet header.
+                substr($0, 25, 4) == "0800" && index(substr($0, 69), inner) {
+                    print c " -> " name[[substr($0, 61, 8)]]
+                }'
+    done | sort
+}
+
+# send_icmp <src n> <src hv> <dst n> <dst hv>
+send_icmp() {
+    local s=$1 shv=$2 d=$3 dhv=$4
+    for c in $chassis_list; do
+        as $c reset_pcap_file br-phys_n1 $c/br-phys_n1
+    done
+    as $dhv reset_pcap_file vm$d $dhv/vm$d
+    pkt=$(fmt_pkt "Ether(dst='00:00:00:0$s:00:01', src='00:00:00:0$s:00:10')/ \
+                   IP(src='192.168.$s.10', dst='192.168.$d.10', ttl=64)/ICMP()")
+    check as $shv ovs-appctl netdev-dummy/receive vm$s $pkt
+    OVS_WAIT_UNTIL([test $($PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" \
+                    $dhv/vm$d-tx.pcap | wc -l) -eq 1])
+}
+
+# Intra-AZ: lr1 is active on az1-icgw1 and lr3 on az1-icgw3.  Traffic
+# between them hairpins between the two IC gateways.
+send_icmp 1 az1-comp1 3 az1-comp2
+AT_CHECK([hops 1 3], [0], [dnl
+az1-comp1 -> az1-icgw1
+az1-icgw1 -> az1-icgw3
+az1-icgw3 -> az1-comp2
+])
+
+send_icmp 3 az1-comp2 1 az1-comp1
+AT_CHECK([hops 3 1], [0], [dnl
+az1-comp2 -> az1-icgw3
+az1-icgw1 -> az1-comp1
+az1-icgw3 -> az1-icgw1
+])
+
+# Inter-AZ.
+send_icmp 1 az1-comp1 2 az2-comp1
+AT_CHECK([hops 1 2], [0], [dnl
+az1-comp1 -> az1-icgw1
+az1-icgw1 -> az2-icgw1
+az2-icgw1 -> az2-comp1
+])
+
+send_icmp 2 az2-comp1 1 az1-comp1
+AT_CHECK([hops 2 1], [0], [dnl
+az1-icgw1 -> az1-comp1
+az2-comp1 -> az2-icgw1
+az2-icgw1 -> az1-icgw1
+])
+
+send_icmp 3 az1-comp2 2 az2-comp1
+AT_CHECK([hops 3 2], [0], [dnl
+az1-comp2 -> az1-icgw3
+az1-icgw3 -> az2-icgw1
+az2-icgw1 -> az2-comp1
+])
+
+# Move lr3 to az1-icgw1: intra-AZ traffic no longer hairpins.
+set_gws az1 lr3-ts az1-icgw1 az1-icgw2 az1-icgw3 az1-icgw4
+ovn_as az1
+wait_row_count Port_Binding 1 logical_port=cr-lr3-ts \
+    chassis=$(fetch_column Chassis _uuid name=az1-icgw1)
+check ovn-nbctl --wait=hv sync
+
+send_icmp 1 az1-comp1 3 az1-comp2
+AT_CHECK([hops 1 3], [0], [dnl
+az1-comp1 -> az1-icgw1
+az1-icgw1 -> az1-comp2
+])
+
+send_icmp 3 az1-comp2 1 az1-comp1
+AT_CHECK([hops 3 1], [0], [dnl
+az1-comp2 -> az1-icgw1
+az1-icgw1 -> az1-comp1
+])
+
+OVN_CLEANUP_IC([az1], [az2])
+AT_CLEANUP
+])
